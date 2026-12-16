@@ -3068,6 +3068,7 @@ async fn apply_and_reconcile_composed_health_result(
             lifecycle_epochs,
             &sandbox_id,
             lifecycle_epoch,
+            resident_resume_failed_recovery_enabled(),
         )
         .await;
     }
@@ -3208,6 +3209,27 @@ async fn apply_composed_health_result(
     })
 }
 
+/// Enables recovery of a `resident_resume_failed` quarantine whose VM the
+/// watchdog repeatedly reads as paused. Off by default.
+pub(crate) const RESIDENT_RESUME_FAILED_RECOVERY_ENV: &str =
+    "SPACE_RESIDENT_RESUME_FAILED_RECOVERY";
+
+/// How long a `resident_resume_failed` episode must have been quarantined
+/// before the watchdog may recover it. node-manager bounds each
+/// `ResumeSandbox`/`PauseSandbox` call by its gRPC request timeout; waiting
+/// strictly longer means the failed resume, and the rollback pause it may
+/// have dispatched, have each answered or expired before a stable `Paused`
+/// reading is trusted.
+pub(crate) const RESIDENT_RESUME_FAILED_RECOVERY_MIN_AGE: Duration =
+    pplx_space_grpc_server::GRPC_REQUEST_TIMEOUT.saturating_mul(2);
+
+fn resident_resume_failed_recovery_enabled() -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        pplx_space_env_vars::env_flag_var(RESIDENT_RESUME_FAILED_RECOVERY_ENV, false)
+    });
+    *ENABLED
+}
+
 async fn reconcile_pause_failed_quarantine(
     db: &crate::db::SharedConnection,
     snapshot_scheduler: &SnapshotScheduler,
@@ -3215,6 +3237,7 @@ async fn reconcile_pause_failed_quarantine(
     lifecycle_epochs: &HealthLifecycleEpochs,
     sandbox_id: &SandboxId,
     lifecycle_epoch: u64,
+    resident_resume_failed_recovery: bool,
 ) {
     let sandbox_id_string = sandbox_id.to_string();
     let _artifact_guard = write_gate
@@ -3234,7 +3257,22 @@ async fn reconcile_pause_failed_quarantine(
         return;
     };
     let recovered = match db.lock() {
-        Ok(db) => match crate::db::recover_pause_failed_quarantine(&db, sandbox_id, target) {
+        Ok(db) => match crate::db::recover_pause_failed_quarantine(&db, sandbox_id, target)
+            .and_then(|recovered| {
+                // A resident resume failure recovers only to a stable pause,
+                // and only once the failed attempt can no longer act.
+                if recovered
+                    || !resident_resume_failed_recovery
+                    || target != crate::db::PauseFailedRecoveryTarget::Paused
+                {
+                    return Ok(recovered);
+                }
+                crate::db::recover_resident_resume_failed_quarantine(
+                    &db,
+                    sandbox_id,
+                    RESIDENT_RESUME_FAILED_RECOVERY_MIN_AGE,
+                )
+            }) {
             Ok(recovered) => recovered,
             Err(error) => {
                 tracing::warn!(sandbox_id = %sandbox_id, %error, "failed to recover pause-failed quarantine");
@@ -3255,7 +3293,7 @@ async fn reconcile_pause_failed_quarantine(
         tracing::info!(
             sandbox_id = %sandbox_id,
             recovered_state = %target.sandbox_state(),
-            "recovered pause-failed quarantine from repeated Firecracker evidence"
+            "recovered sbx-manager quarantine from repeated Firecracker evidence"
         );
     }
 }

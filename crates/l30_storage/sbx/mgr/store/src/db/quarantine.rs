@@ -566,13 +566,48 @@ pub fn recover_pause_failed_quarantine(
     id: &SandboxId,
     target: PauseFailedRecoveryTarget,
 ) -> std::result::Result<bool, PauseFailedRecoveryError> {
+    recover_sbx_manager_quarantine(
+        conn,
+        id,
+        SandboxQuarantineReasonCode::PauseFailed,
+        target,
+        None,
+    )
+}
+
+/// Recover an sbx-manager resident-resume failure to `Paused` after the
+/// caller establishes that the VM is stably paused. The episode must have
+/// entered quarantine at least `min_age` ago, so no resume or pause the
+/// failed attempt dispatched can still change the VM. A missing or
+/// unreadable entry time leaves the row quarantined.
+pub fn recover_resident_resume_failed_quarantine(
+    conn: &Connection,
+    id: &SandboxId,
+    min_age: std::time::Duration,
+) -> std::result::Result<bool, PauseFailedRecoveryError> {
+    recover_sbx_manager_quarantine(
+        conn,
+        id,
+        SandboxQuarantineReasonCode::ResidentResumeFailed,
+        PauseFailedRecoveryTarget::Paused,
+        Some(min_age),
+    )
+}
+
+fn recover_sbx_manager_quarantine(
+    conn: &Connection,
+    id: &SandboxId,
+    reason_code: SandboxQuarantineReasonCode,
+    target: PauseFailedRecoveryTarget,
+    min_age: Option<std::time::Duration>,
+) -> std::result::Result<bool, PauseFailedRecoveryError> {
     let sandbox_id = id.to_string();
     let source = SandboxQuarantineSource::SbxManager.as_str();
-    let reason = SandboxQuarantineReasonCode::PauseFailed.as_str();
+    let reason = reason_code.as_str();
     let tx = immediate_transaction(conn)?;
-    let Some(quarantine_id): Option<String> = tx
+    let Some((quarantine_id, entered_at)): Option<(String, Option<timestamps::EpochSeconds>)> = tx
         .query_row(
-            "SELECT qs.quarantine_id
+            "SELECT qs.quarantine_id, qs.entered_at
                FROM sandboxes s
                JOIN sandbox_quarantine_state qs ON qs.sandbox_id = s.id
               WHERE s.id = ?1
@@ -580,13 +615,25 @@ pub fn recover_pause_failed_quarantine(
                 AND qs.source = ?2
                 AND qs.reason_code = ?3",
             params![&sandbox_id, source, reason],
-            |row| row.get(0),
+            // An unreadable entry time is not an age: it never passes the guard.
+            |row| Ok((row.get(0)?, row.get(1).ok())),
         )
         .optional()?
     else {
         tx.commit()?;
         return Ok(false);
     };
+    let now_text = now()?;
+    if let Some(min_age) = min_age {
+        let min_age = i64::try_from(min_age.as_secs()).unwrap_or(i64::MAX);
+        let old_enough = entered_at
+            .zip(now_text.parse::<i64>().ok())
+            .is_some_and(|(entered_at, now)| now.saturating_sub(entered_at.get()) >= min_age);
+        if !old_enough {
+            tx.commit()?;
+            return Ok(false);
+        }
+    }
     let target_state = target.sandbox_state();
     let changed = tx.execute(
         "UPDATE sandboxes
@@ -606,7 +653,7 @@ pub fn recover_pause_failed_quarantine(
             )",
         params![
             target_state.as_str(),
-            now()?,
+            now_text,
             &sandbox_id,
             &quarantine_id,
             source,

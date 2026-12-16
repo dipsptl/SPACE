@@ -216,6 +216,32 @@ holds it; the node reports the sandbox missing; and a ready suspend snapshot
 taken before the quarantine covers all of the sandbox's recorded activity. That
 snapshot doesn't include the writes the discarded filesystem held.
 
+## A sandbox quarantined after a failed resume or pause
+
+When sandbox-manager can't tell whether a pause or a resident resume left the
+VM running or paused, it quarantines the sandbox with reason `pause_failed` or
+`resident_resume_failed`. While it's quarantined, sandbox-manager refuses its
+teardown suspend, so on Kubernetes the pod stays `Terminating`, and a v2 drain
+reports the sandbox as quarantined.
+
+The watchdog recovers a `pause_failed` sandbox on its own once two
+consecutive Firecracker probes in the same lifecycle read the same definitive
+state: `Running` recovers it to started and `Paused` to paused.
+
+With `SPACE_RESIDENT_RESUME_FAILED_RECOVERY` on (sandbox-manager, off by
+default), the watchdog also recovers a `resident_resume_failed` sandbox to
+paused. It does so only when two consecutive probes read `Paused` and the
+quarantine is older than twice node-manager's gRPC request timeout, so the
+failed resume and any rollback pause it sent have finished or expired. A VM
+that reads `Running`, not started, shut down, or can't be read stays
+quarantined. Once the sandbox is paused again, a teardown suspend or a drain
+suspends it as usual. The control plane takes the node's `suspended`
+publication for it only when that publication names the sandbox's active
+execution exactly (generation and pod UID) and a full suspend capture the node
+registered after the quarantine began; it then retires that execution and
+records the recovery in the quarantine history. Turning the setting off stops
+new recoveries; ones already made stay made.
+
 ## A sandbox whose pod is gone while its node still holds it
 
 When a Kubernetes sandbox's pod disappears, the cluster controller's

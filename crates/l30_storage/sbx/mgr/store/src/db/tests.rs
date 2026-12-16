@@ -7305,6 +7305,134 @@ fn pause_failed_recovery_requires_exact_quarantine_fence() {
     }
 }
 
+const RRF_TEST_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(240);
+
+fn resident_resume_failed_test_row(conn: &Connection, age_secs: i64) -> SandboxId {
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    insert_test_sandbox(
+        conn,
+        TestSandboxInsert::new(&id, "resumbx", SandboxState::Resuming),
+    );
+    assert!(
+        mark_quarantined_from_state(
+            conn,
+            &id,
+            SandboxState::Resuming,
+            SandboxQuarantineSource::SbxManager,
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            "resume failed; runtime state unobservable",
+            SandboxQuarantineNextAction::RequiresOperatorAttention,
+        )
+        .unwrap()
+    );
+    let entered_at = now_epoch_i64().unwrap() - age_secs;
+    conn.execute(
+        "UPDATE sandbox_quarantine_state SET entered_at = ?2 WHERE sandbox_id = ?1",
+        params![id, entered_at.to_string()],
+    )
+    .unwrap();
+    sandbox_id
+}
+
+fn recovered_state(conn: &Connection, sandbox_id: &SandboxId) -> (String, Option<String>, bool) {
+    conn.query_row(
+        "SELECT s.state, s.failure_reason,
+                NOT EXISTS (SELECT 1 FROM sandbox_quarantine_state WHERE sandbox_id = s.id)
+           FROM sandboxes s
+          WHERE s.id = ?1",
+        params![sandbox_id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+#[test]
+fn resident_resume_failed_quarantine_recovers_to_paused_once_old_enough() {
+    let conn = test_conn();
+    let sandbox_id = resident_resume_failed_test_row(&conn, 241);
+    assert!(
+        recover_resident_resume_failed_quarantine(&conn, &sandbox_id, RRF_TEST_MIN_AGE).unwrap()
+    );
+    assert_eq!(
+        recovered_state(&conn, &sandbox_id),
+        ("paused".to_string(), None, true)
+    );
+    assert!(
+        !recover_resident_resume_failed_quarantine(&conn, &sandbox_id, RRF_TEST_MIN_AGE).unwrap()
+    );
+}
+
+#[test]
+fn resident_resume_failed_quarantine_younger_than_guard_stays_quarantined() {
+    // Non-vacuity: the same fixture only older recovers.
+    for (age_secs, recovers) in [(0, false), (200, false), (241, true)] {
+        let conn = test_conn();
+        let sandbox_id = resident_resume_failed_test_row(&conn, age_secs);
+        assert_eq!(
+            recover_resident_resume_failed_quarantine(&conn, &sandbox_id, RRF_TEST_MIN_AGE)
+                .unwrap(),
+            recovers,
+            "age {age_secs}s"
+        );
+        assert_eq!(recovered_state(&conn, &sandbox_id).2, recovers);
+    }
+}
+
+#[test]
+fn resident_resume_failed_quarantine_with_unreadable_entry_time_stays_quarantined() {
+    let conn = test_conn();
+    let sandbox_id = resident_resume_failed_test_row(&conn, 241);
+    conn.execute(
+        "UPDATE sandbox_quarantine_state SET entered_at = 'not-a-time' WHERE sandbox_id = ?1",
+        params![sandbox_id.to_string()],
+    )
+    .unwrap();
+    assert!(
+        !recover_resident_resume_failed_quarantine(&conn, &sandbox_id, RRF_TEST_MIN_AGE).unwrap()
+    );
+    assert!(!recovered_state(&conn, &sandbox_id).2);
+}
+
+#[test]
+fn reason_specific_sbx_manager_recovery_does_not_cross_reasons() {
+    // A pause failure never takes the resident-resume path, and the
+    // pause-failed path never recovers a resident resume failure.
+    let conn = test_conn();
+    let pause_failed = pause_failed_test_row(&conn);
+    assert!(
+        !recover_resident_resume_failed_quarantine(&conn, &pause_failed, std::time::Duration::ZERO)
+            .unwrap()
+    );
+    assert!(
+        recover_pause_failed_quarantine(&conn, &pause_failed, PauseFailedRecoveryTarget::Paused)
+            .unwrap()
+    );
+    let resident = resident_resume_failed_test_row(&conn, 241);
+    assert!(
+        !recover_pause_failed_quarantine(&conn, &resident, PauseFailedRecoveryTarget::Paused)
+            .unwrap()
+    );
+    assert!(recover_resident_resume_failed_quarantine(&conn, &resident, RRF_TEST_MIN_AGE).unwrap());
+}
+
+#[test]
+fn resident_resume_failed_recovery_requires_exact_quarantine_fence() {
+    for mutation in [
+        "UPDATE sandbox_quarantine_state SET source = 'node_state_publish' WHERE sandbox_id = ?1",
+        "UPDATE sandboxes SET state = 'started' WHERE id = ?1",
+    ] {
+        let conn = test_conn();
+        let sandbox_id = resident_resume_failed_test_row(&conn, 241);
+        conn.execute(mutation, params![sandbox_id.to_string()])
+            .unwrap();
+        assert!(
+            !recover_resident_resume_failed_quarantine(&conn, &sandbox_id, RRF_TEST_MIN_AGE)
+                .unwrap()
+        );
+    }
+}
+
 // The production collision shape: a launch-failure row keeps its
 // registration, then a later sandbox's gateway is assigned the same
 // (pid, uid). The stale Failed row must not shadow (two-match) or
@@ -8922,8 +9050,8 @@ fn every_recovery_table_writer_is_fenced_or_explicitly_exempt() {
              a live lease and a foreign owner with its own probe",
         ),
         (
-            "recover_pause_failed_quarantine",
-            "a separate non-claim recovery path; pins the episode it read in the \
+            "recover_sbx_manager_quarantine",
+            "the pause-failed and resident-resume-failed non-claim recovery path; pins the episode it read in the \
              same transaction and fails typed on a row-count mismatch",
         ),
         (

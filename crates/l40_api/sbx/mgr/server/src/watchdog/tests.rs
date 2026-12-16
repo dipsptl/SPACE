@@ -1104,35 +1104,60 @@ fn pause_failed_recovery_requires_two_matching_firecracker_states() {
     );
 }
 
-async fn pause_failed_recovery_fixture(
-    firecracker_state: VmState,
-) -> (
+type QuarantineRecoveryFixture = (
     crate::db::SharedConnection,
     Arc<SnapshotScheduler>,
     NodeWriteGate,
     HealthLifecycleEpochs,
     SandboxId,
-) {
+);
+
+async fn pause_failed_recovery_fixture(firecracker_state: VmState) -> QuarantineRecoveryFixture {
+    let observation = |_| {
+        let mut observation = sample(HealthProbeOutcome::Success);
+        observation.firecracker_state = Some(firecracker_state);
+        observation
+    };
+    sbx_manager_quarantine_fixture(
+        crate::state::SandboxState::Pausing,
+        SandboxQuarantineReasonCode::PauseFailed,
+        0,
+        (0..HEALTH_SUCCESS_THRESHOLD).map(observation).collect(),
+    )
+    .await
+}
+
+/// A row sbx-manager quarantined from `from_state` for `reason`, entered
+/// `age_secs` ago, with `observations` as its Firecracker probe history.
+async fn sbx_manager_quarantine_fixture(
+    from_state: crate::state::SandboxState,
+    reason: SandboxQuarantineReasonCode,
+    age_secs: u64,
+    observations: Vec<HealthObservation>,
+) -> QuarantineRecoveryFixture {
     let sandbox_id = SandboxId::new();
     let sandbox_id_string = sandbox_id.to_string();
     let conn = crate::db::test_conn();
-    insert_test_sandbox(
-        &conn,
-        &sandbox_id_string,
-        crate::state::SandboxState::Pausing,
-    );
+    insert_test_sandbox(&conn, &sandbox_id_string, from_state);
     assert!(
         crate::db::mark_quarantined_from_state(
             &conn,
             &sandbox_id_string,
-            crate::state::SandboxState::Pausing,
+            from_state,
             SandboxQuarantineSource::SbxManager,
-            SandboxQuarantineReasonCode::PauseFailed,
-            "pause response was ambiguous",
+            reason,
+            "runtime outcome was ambiguous",
             SandboxQuarantineNextAction::RequiresOperatorAttention,
         )
-        .expect("pause-failed quarantine must be recorded")
+        .expect("sbx-manager quarantine must be recorded")
     );
+    let entered_at = crate::db::now_epoch_i64().expect("clock must be valid")
+        - i64::try_from(age_secs).expect("age must fit");
+    conn.execute(
+        "UPDATE sandbox_quarantine_state SET entered_at = ?2 WHERE sandbox_id = ?1",
+        [sandbox_id_string.clone(), entered_at.to_string()],
+    )
+    .expect("quarantine entry time must be writable");
     let db = crate::db::SharedConnection::new(conn);
     let auto_lifecycle = crate::auto_lifecycle::AutoLifecycleCoordinator::default();
     let write_gate = NodeWriteGate::unsealed_for_test(auto_lifecycle.clone());
@@ -1150,9 +1175,7 @@ async fn pause_failed_recovery_fixture(
         .add_sandbox(sandbox_id_string.clone(), "seed".to_string())
         .await;
     let mut health = test_health();
-    for _ in 0..HEALTH_SUCCESS_THRESHOLD {
-        let mut observation = sample(HealthProbeOutcome::Success);
-        observation.firecracker_state = Some(firecracker_state);
+    for observation in observations {
         health
             .health_components
             .push(HealthComponent::Firecracker, observation);
@@ -1182,6 +1205,7 @@ async fn pause_failed_recovery_applies_node_side_effects() {
         &lifecycle_epochs,
         &sandbox_id,
         0,
+        false,
     )
     .await;
 
@@ -1230,6 +1254,7 @@ async fn pause_failed_recovery_revalidates_epoch_after_artifact_lock() {
                 &lifecycle_epochs,
                 &sandbox_id,
                 0,
+                false,
             )
             .await;
         })
@@ -1250,6 +1275,143 @@ async fn pause_failed_recovery_revalidates_epoch_after_artifact_lock() {
         );
     }
     assert!(snapshot_scheduler.is_active(&sandbox_id_string).await);
+}
+
+fn firecracker_observation(state: Option<VmState>) -> HealthObservation {
+    let mut observation = sample(HealthProbeOutcome::Success);
+    observation.firecracker_state = state;
+    observation
+}
+
+const RRF_OLD_ENOUGH_SECS: u64 = RESIDENT_RESUME_FAILED_RECOVERY_MIN_AGE.as_secs() + 1;
+
+/// Run one watchdog recovery pass over a resident-resume-failed row and
+/// report whether it left quarantine.
+async fn resident_resume_failed_recovers(
+    age_secs: u64,
+    observations: Vec<HealthObservation>,
+    switch_on: bool,
+) -> Option<crate::state::SandboxStatus> {
+    let (db, snapshot_scheduler, write_gate, lifecycle_epochs, sandbox_id) =
+        sbx_manager_quarantine_fixture(
+            crate::state::SandboxState::Resuming,
+            SandboxQuarantineReasonCode::ResidentResumeFailed,
+            age_secs,
+            observations,
+        )
+        .await;
+    reconcile_pause_failed_quarantine(
+        &db,
+        snapshot_scheduler.as_ref(),
+        &write_gate,
+        &lifecycle_epochs,
+        &sandbox_id,
+        0,
+        switch_on,
+    )
+    .await;
+    let db = db.lock().expect("database mutex must not be poisoned");
+    let state = crate::db::get_sandbox(&db, &sandbox_id.to_string())
+        .expect("sandbox state must be readable")
+        .expect("sandbox must exist")
+        .state;
+    (state != crate::state::SandboxStatus::from(crate::state::SandboxState::Quarantined))
+        .then_some(state)
+}
+
+fn stable(state: Option<VmState>) -> Vec<HealthObservation> {
+    (0..HEALTH_SUCCESS_THRESHOLD)
+        .map(|_| firecracker_observation(state))
+        .collect()
+}
+
+#[test]
+fn resident_resume_failed_guard_outlasts_the_node_mutation_bound() {
+    assert!(RESIDENT_RESUME_FAILED_RECOVERY_MIN_AGE > pplx_space_grpc_server::GRPC_REQUEST_TIMEOUT);
+}
+
+#[tokio::test]
+async fn resident_resume_failed_stably_paused_and_old_enough_recovers_to_paused() {
+    assert_eq!(
+        resident_resume_failed_recovers(RRF_OLD_ENOUGH_SECS, stable(Some(VmState::Paused)), true)
+            .await,
+        Some(crate::state::SandboxStatus::from(
+            crate::state::SandboxState::Paused
+        ))
+    );
+}
+
+#[tokio::test]
+async fn resident_resume_failed_recovery_is_off_by_default_switch() {
+    assert_eq!(
+        resident_resume_failed_recovers(RRF_OLD_ENOUGH_SECS, stable(Some(VmState::Paused)), false)
+            .await,
+        None
+    );
+    // Non-vacuity: the same fixture with the switch on recovers.
+    assert!(
+        resident_resume_failed_recovers(RRF_OLD_ENOUGH_SECS, stable(Some(VmState::Paused)), true)
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn resident_resume_failed_running_vm_stays_quarantined() {
+    // A stable Running reading recovers a pause failure to Started, but a
+    // resident resume failure only to a stable pause.
+    assert_eq!(
+        resident_resume_failed_recovers(RRF_OLD_ENOUGH_SECS, stable(Some(VmState::Running)), true)
+            .await,
+        None
+    );
+    assert!(
+        resident_resume_failed_recovers(RRF_OLD_ENOUGH_SECS, stable(Some(VmState::Paused)), true)
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn resident_resume_failed_unreadable_or_not_started_vm_stays_quarantined() {
+    let mut unreadable = stable(Some(VmState::Paused));
+    unreadable.last_mut().expect("threshold is nonzero").outcome = HealthProbeOutcome::Timeout;
+    let mut one_paused = stable(Some(VmState::Paused));
+    one_paused.truncate(HEALTH_SUCCESS_THRESHOLD - 1);
+    for observations in [
+        stable(Some(VmState::NotStarted)),
+        stable(Some(VmState::Shutdown)),
+        stable(None),
+        unreadable,
+        one_paused,
+    ] {
+        assert_eq!(
+            resident_resume_failed_recovers(RRF_OLD_ENOUGH_SECS, observations, true).await,
+            None
+        );
+    }
+    assert!(
+        resident_resume_failed_recovers(RRF_OLD_ENOUGH_SECS, stable(Some(VmState::Paused)), true)
+            .await
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn resident_resume_failed_younger_than_guard_stays_quarantined() {
+    let guard = RESIDENT_RESUME_FAILED_RECOVERY_MIN_AGE.as_secs();
+    for age_secs in [0, guard - 1] {
+        assert_eq!(
+            resident_resume_failed_recovers(age_secs, stable(Some(VmState::Paused)), true).await,
+            None,
+            "age {age_secs}s"
+        );
+    }
+    assert!(
+        resident_resume_failed_recovers(guard + 1, stable(Some(VmState::Paused)), true)
+            .await
+            .is_some()
+    );
 }
 
 #[test]
