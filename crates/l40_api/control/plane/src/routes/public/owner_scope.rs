@@ -252,7 +252,11 @@ async fn authorize_request(state: &AppState, request: Request) -> Result<Request
         // asserted subject. All sandbox-scoped routes were checked above.
         if !matches!(
             relative,
-            "/sandboxes" | "/templates" | "/templates/{template_name}" | "/volumes"
+            "/sandboxes"
+                | "/templates"
+                | "/templates/{template_name}"
+                | "/volumes"
+                | "/volumes/{volume_id}"
         ) {
             return Err(PublicApiError::forbidden(
                 "operation does not support an asserted owner",

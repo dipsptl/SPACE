@@ -33,6 +33,7 @@ type ReplayKey = (OrgId, &'static str, &'static str, String);
 #[derive(Default)]
 struct InMemoryVolumeStore {
     entries: Mutex<HashMap<ReplayKey, (RequestFingerprint, VolumeRecord)>>,
+    volumes: Mutex<HashMap<(OrgId, PublicVolumeId), StoredVolume>>,
     fail_next: AtomicUsize,
 }
 
@@ -75,7 +76,34 @@ impl VolumeStore for InMemoryVolumeStore {
                 created_at: OffsetDateTime::now_utc(),
             };
             entries.insert(key, (input.request_fingerprint, record.clone()));
+            self.volumes.lock().expect("lock").insert(
+                (input.org_id, record.id),
+                StoredVolume {
+                    record: record.clone(),
+                    state: VolumeState::Available {
+                        latest_operation_id: None,
+                    },
+                },
+            );
             Ok(record)
+        })
+    }
+
+    fn get_volume(
+        &self,
+        org_id: OrgId,
+        volume_id: PublicVolumeId,
+    ) -> VolumeStoreFuture<'_, Option<StoredVolume>, VolumeUnavailable> {
+        Box::pin(async move {
+            if self.fail_next.swap(0, Ordering::SeqCst) != 0 {
+                return Err(VolumeUnavailable);
+            }
+            Ok(self
+                .volumes
+                .lock()
+                .expect("lock")
+                .get(&(org_id, volume_id))
+                .cloned())
         })
     }
 }
@@ -404,6 +432,14 @@ async fn create_volume_two_orgs_auth_and_federated_attribution() -> TestDbResult
             .await?
             .expect("federated subject was materialized");
     assert_ne!(effective.org.id, org_a);
+    // The unverified creator is attribution, not a second authorization boundary.
+    let path = format!("/v1/volumes/{}", v1["id"].as_str().unwrap());
+    let (status, _, read) = send(&app, Method::GET, &path, Some("ka"), None, &fed_u2, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(read, v1);
+    let (status, _, _) = send(&app, Method::GET, &path, Some("ka"), None, &[], None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     let entries = store.entries.lock().expect("lock");
     for (body, expected_org) in [
         (&ba, org_a),
@@ -552,5 +588,213 @@ async fn create_volume_validation_retry_and_gating_parity() -> TestDbResult<()> 
     }
     let (st, _, _) = send(&app, Method::GET, "/v1/volumes", Some(key), None, &[], None).await;
     assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_volume_exposes_mount_state_and_keeps_the_latest_operation_after_cleanup()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org_id = OrgId::from_uuid(SEED_ORG_ID);
+    let key = "vol-read";
+    seed_key(&db, org_id, key, false).await?;
+    let store = Arc::new(InMemoryVolumeStore::default());
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let (status, _, created) = post(&app, Some(key), "create-for-read", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id: PublicVolumeId = created["id"].as_str().unwrap().parse().unwrap();
+    let path = format!("/v1/volumes/{id}");
+    let read = || send(&app, Method::GET, &path, Some(key), None, &[], None);
+    let (status, _, body) = read().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, created);
+    assert!(body.get("tenant_id").is_none());
+
+    let spec = pplx_space_public_api_http::public_docs::public_openapi_value();
+    let mut leaked = body.clone();
+    leaked["tenant_id"] = json!(org_id.to_string());
+    for (route, method, status) in [
+        ("/volumes", "post", "201"),
+        ("/volumes/{volume_id}", "get", "200"),
+    ] {
+        let schema = &spec["paths"][route][method]["responses"][status]["content"]["application/json"]
+            ["schema"];
+        let validator = jsonschema::validator_for(schema).expect("volume response schema");
+        assert!(validator.is_valid(&body), "{method} {route}");
+        assert!(!validator.is_valid(&leaked), "{method} {route}");
+    }
+
+    let operation = OperationId::new();
+    let sandbox = PublicSandboxId::new();
+    let attachments = vec![VolumeAttachment {
+        sandbox_id: sandbox,
+        path: "/data".to_owned(),
+        subpath: None,
+        access: VolumeAccess::Write,
+        operation_id: operation,
+    }];
+    let mut expected = created.clone();
+    expected["latest_operation_id"] = json!(operation);
+    expected["attachments"] = json!([{
+        "sandbox_id": sandbox, "path": "/data", "subpath": null, "access": "write", "operation_id": operation,
+    }]);
+    for (state, name, failure) in [
+        (
+            VolumeState::Attaching {
+                latest_operation_id: operation,
+                attachments: attachments.clone(),
+            },
+            "attaching",
+            Value::Null,
+        ),
+        (
+            VolumeState::Attached {
+                latest_operation_id: operation,
+                attachments: attachments.clone(),
+            },
+            "attached",
+            Value::Null,
+        ),
+        (
+            VolumeState::FailedBound {
+                latest_operation_id: operation,
+                attachments,
+                failure_reason: VolumeFailureReason::MountFailed,
+            },
+            "failed_bound",
+            json!("mount_failed"),
+        ),
+    ] {
+        // Bound volumes do not expire, even while the first mount is in flight.
+        {
+            let mut volumes = store.volumes.lock().unwrap();
+            let volume = volumes.get_mut(&(org_id, id)).unwrap();
+            volume.record.created_at = OffsetDateTime::UNIX_EPOCH;
+            volume.state = state;
+        }
+        expected["created_at"] = json!("1970-01-01T00:00:00Z");
+        expected["state"] = json!(name);
+        expected["failure_reason"] = failure;
+        let (status, _, actual) = read().await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(actual, expected);
+    }
+
+    {
+        let mut volumes = store.volumes.lock().unwrap();
+        let volume = volumes.get_mut(&(org_id, id)).unwrap();
+        volume.state = VolumeState::Available {
+            latest_operation_id: Some(operation),
+        };
+        volume.record.created_at =
+            OffsetDateTime::parse(created["created_at"].as_str().unwrap(), &Rfc3339).unwrap();
+    }
+    let mut cleaned = created;
+    cleaned["latest_operation_id"] = json!(operation);
+    let (status, _, actual) = read().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(actual, cleaned);
+    Ok(())
+}
+
+#[tokio::test]
+async fn get_volume_hides_foreign_expired_and_missing_resources_and_unmounted_routes()
+-> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let other = OrgId::from_uuid(Uuid::from_u128(2));
+    seed_key(&db, org, "owner", false).await?;
+    seed_key(&db, other, "other", false).await?;
+    let store = Arc::new(InMemoryVolumeStore::default());
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let (status, _, created) = post(&app, Some("owner"), "private", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id: PublicVolumeId = created["id"].as_str().unwrap().parse().unwrap();
+    let path = format!("/v1/volumes/{id}");
+    let rid = [("x-request-id", "req-volume-read")];
+    let (status, _, _) = send(&app, Method::GET, &path, None, None, &rid, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, missing) = send(
+        &app,
+        Method::GET,
+        &format!("/v1/volumes/{}", PublicVolumeId::new()),
+        Some("owner"),
+        None,
+        &rid,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(missing["code"], "not_found");
+    assert_eq!(missing["message"], "Resource not found.");
+    assert_eq!(missing["retryable"], false);
+    let (status, _, foreign) =
+        send(&app, Method::GET, &path, Some("other"), None, &rid, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(foreign, missing);
+    for invalid in [
+        "invalid".to_owned(),
+        OperationId::new().to_string(),
+        PublicSandboxId::new().to_string(),
+        "vol_xyz".to_owned(),
+    ] {
+        let path = format!("/v1/volumes/{invalid}");
+        let (status, _, error) =
+            send(&app, Method::GET, &path, Some("owner"), None, &rid, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+        assert_eq!(error["code"], "invalid_request");
+        assert_eq!(error["message"], "invalid volume id");
+    }
+    store.fail_next.store(1, Ordering::SeqCst);
+    let (status, _, error) = send(&app, Method::GET, &path, Some("owner"), None, &rid, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error["code"], "service_unavailable");
+    assert_eq!(error["retryable"], true);
+    let disabled = build_app(
+        &db,
+        EnabledOrgs::Listed(BTreeSet::from([other])),
+        Some(store.clone()),
+        false,
+    )
+    .await?;
+    let absent = build_app(&db, EnabledOrgs::All, None, false).await?;
+    for method in [Method::GET, Method::PUT] {
+        let (_, _, unknown) = send(
+            &app,
+            method.clone(),
+            "/v1/unknown",
+            Some("owner"),
+            None,
+            &rid,
+            None,
+        )
+        .await;
+        for router in [&disabled, &absent] {
+            let (status, headers, body) = send(
+                router,
+                method.clone(),
+                &path,
+                Some("owner"),
+                None,
+                &rid,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert!(!headers.contains_key(header::ALLOW));
+            assert_eq!(body, unknown);
+        }
+    }
+    {
+        let mut volumes = store.volumes.lock().unwrap();
+        let volume = volumes.get_mut(&(org, id)).unwrap();
+        let now = OffsetDateTime::now_utc();
+        volume.record.created_at = now - time::Duration::days(30);
+        assert!(!volume.expired_at(now - time::Duration::nanoseconds(1)));
+        assert!(volume.expired_at(now));
+    }
+    let (status, _, body) = send(&app, Method::GET, &path, Some("owner"), None, &rid, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, missing);
     Ok(())
 }
