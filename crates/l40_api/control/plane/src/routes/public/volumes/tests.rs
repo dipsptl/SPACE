@@ -106,6 +106,34 @@ impl VolumeStore for InMemoryVolumeStore {
                 .cloned())
         })
     }
+
+    fn delete_available_volume(
+        &self,
+        org_id: OrgId,
+        volume_id: PublicVolumeId,
+    ) -> VolumeStoreFuture<'_, (), DeleteVolumeError> {
+        Box::pin(async move {
+            if self.fail_next.swap(0, Ordering::SeqCst) != 0 {
+                return Err(VolumeUnavailable.into());
+            }
+            let mut volumes = self.volumes.lock().expect("lock");
+            let key = (org_id, volume_id);
+            let volume = volumes.get(&key).ok_or(DeleteVolumeError::NotFound)?;
+            volume.check_delete(org_id, volume_id, OffsetDateTime::now_utc())?;
+            volumes.remove(&key);
+            Ok(())
+        })
+    }
+}
+
+pub(in crate::routes::public) async fn volume_test_state(
+    db: &TestDb,
+    key: &str,
+) -> TestDbResult<AppState> {
+    seed_key(db, OrgId::from_uuid(SEED_ORG_ID), key, false).await?;
+    let mut state = AppState::from_pool(db.pool.clone()).await?;
+    state.volume_store = Some(Arc::new(InMemoryVolumeStore::default()));
+    Ok(state)
 }
 
 async fn seed_key(
@@ -205,6 +233,9 @@ async fn send(
     let status = resp.status();
     let headers = resp.headers().clone();
     let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+    if status == StatusCode::NO_CONTENT {
+        assert!(bytes.is_empty());
+    }
     let json = if bytes.is_empty() {
         Value::Null
     } else {
@@ -439,6 +470,10 @@ async fn create_volume_two_orgs_auth_and_federated_attribution() -> TestDbResult
     assert_eq!(read, v1);
     let (status, _, _) = send(&app, Method::GET, &path, Some("ka"), None, &[], None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = send(&app, Method::DELETE, &path, Some("ka"), None, &[], None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = send(&app, Method::DELETE, &path, Some("ka"), None, &fed_u2, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
 
     let entries = store.entries.lock().expect("lock");
     for (body, expected_org) in [
@@ -592,7 +627,7 @@ async fn create_volume_validation_retry_and_gating_parity() -> TestDbResult<()> 
 }
 
 #[tokio::test]
-async fn get_volume_exposes_mount_state_and_keeps_the_latest_operation_after_cleanup()
+async fn bound_volumes_reject_deletion_and_keep_the_latest_operation_after_cleanup()
 -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let org_id = OrgId::from_uuid(SEED_ORG_ID);
@@ -675,6 +710,16 @@ async fn get_volume_exposes_mount_state_and_keeps_the_latest_operation_after_cle
         expected["created_at"] = json!("1970-01-01T00:00:00Z");
         expected["state"] = json!(name);
         expected["failure_reason"] = failure;
+        let (status, _, error) =
+            send(&app, Method::DELETE, &path, Some(key), None, &[], None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["code"], "conflict");
+        assert_eq!(error["message"], "Volume is already reserved or attached.");
+        assert_eq!(error["retryable"], false);
+        assert_eq!(
+            error["details"],
+            json!([{"key":"reason","value":"volume_in_use"}])
+        );
         let (status, _, actual) = read().await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(actual, expected);
@@ -694,11 +739,13 @@ async fn get_volume_exposes_mount_state_and_keeps_the_latest_operation_after_cle
     let (status, _, actual) = read().await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(actual, cleaned);
+    let (status, _, _) = send(&app, Method::DELETE, &path, Some(key), None, &[], None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
     Ok(())
 }
 
 #[tokio::test]
-async fn get_volume_hides_foreign_expired_and_missing_resources_and_unmounted_routes()
+async fn volume_routes_hide_foreign_expired_and_missing_resources_and_unmounted_routes()
 -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let org = OrgId::from_uuid(SEED_ORG_ID);
@@ -712,8 +759,10 @@ async fn get_volume_hides_foreign_expired_and_missing_resources_and_unmounted_ro
     let id: PublicVolumeId = created["id"].as_str().unwrap().parse().unwrap();
     let path = format!("/v1/volumes/{id}");
     let rid = [("x-request-id", "req-volume-read")];
-    let (status, _, _) = send(&app, Method::GET, &path, None, None, &rid, None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for method in [Method::GET, Method::DELETE] {
+        let (status, _, _) = send(&app, method, &path, None, None, &rid, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
     let (status, _, missing) = send(
         &app,
         Method::GET,
@@ -728,10 +777,11 @@ async fn get_volume_hides_foreign_expired_and_missing_resources_and_unmounted_ro
     assert_eq!(missing["code"], "not_found");
     assert_eq!(missing["message"], "Resource not found.");
     assert_eq!(missing["retryable"], false);
-    let (status, _, foreign) =
-        send(&app, Method::GET, &path, Some("other"), None, &rid, None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(foreign, missing);
+    for method in [Method::GET, Method::DELETE] {
+        let (status, _, foreign) = send(&app, method, &path, Some("other"), None, &rid, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(foreign, missing);
+    }
     for invalid in [
         "invalid".to_owned(),
         OperationId::new().to_string(),
@@ -739,11 +789,13 @@ async fn get_volume_hides_foreign_expired_and_missing_resources_and_unmounted_ro
         "vol_xyz".to_owned(),
     ] {
         let path = format!("/v1/volumes/{invalid}");
-        let (status, _, error) =
-            send(&app, Method::GET, &path, Some("owner"), None, &rid, None).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
-        assert_eq!(error["code"], "invalid_request");
-        assert_eq!(error["message"], "invalid volume id");
+        for method in [Method::GET, Method::DELETE] {
+            let (status, _, error) =
+                send(&app, method, &path, Some("owner"), None, &rid, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+            assert_eq!(error["code"], "invalid_request");
+            assert_eq!(error["message"], "invalid volume id");
+        }
     }
     store.fail_next.store(1, Ordering::SeqCst);
     let (status, _, error) = send(&app, Method::GET, &path, Some("owner"), None, &rid, None).await;
@@ -758,7 +810,7 @@ async fn get_volume_hides_foreign_expired_and_missing_resources_and_unmounted_ro
     )
     .await?;
     let absent = build_app(&db, EnabledOrgs::All, None, false).await?;
-    for method in [Method::GET, Method::PUT] {
+    for method in [Method::GET, Method::DELETE, Method::PUT] {
         let (_, _, unknown) = send(
             &app,
             method.clone(),
@@ -793,8 +845,55 @@ async fn get_volume_hides_foreign_expired_and_missing_resources_and_unmounted_ro
         assert!(!volume.expired_at(now - time::Duration::nanoseconds(1)));
         assert!(volume.expired_at(now));
     }
-    let (status, _, body) = send(&app, Method::GET, &path, Some("owner"), None, &rid, None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body, missing);
+    for method in [Method::GET, Method::DELETE] {
+        let (status, _, body) = send(&app, method, &path, Some("owner"), None, &rid, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, missing);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_volume_succeeds_once_and_create_replay_does_not_resurrect_it() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let org = OrgId::from_uuid(SEED_ORG_ID);
+    let key = "volume-creator";
+    seed_key(&db, org, key, false).await?;
+    seed_key(&db, org, "same-org-member", false).await?;
+    let store = Arc::new(InMemoryVolumeStore::default());
+    let app = build_app(&db, EnabledOrgs::All, Some(store.clone()), false).await?;
+    let (status, _, created) = post(&app, Some(key), "create", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let path = format!("/v1/volumes/{}", created["id"].as_str().expect("volume ID"));
+    let delete = || {
+        send(
+            &app,
+            Method::DELETE,
+            &path,
+            Some("same-org-member"),
+            None,
+            &[],
+            None,
+        )
+    };
+
+    store.fail_next.store(1, Ordering::SeqCst);
+    let (status, _, error) = delete().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error["code"], "service_unavailable");
+    assert_eq!(error["retryable"], true);
+
+    let (first, second) = tokio::join!(delete(), delete());
+    let mut statuses = [first.0, second.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::NO_CONTENT, StatusCode::NOT_FOUND]);
+    let (status, _, replay) = post(&app, Some(key), "create", &[]).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(replay, created);
+    for method in [Method::GET, Method::DELETE] {
+        let (status, _, body) = send(&app, method, &path, Some(key), None, &[], None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["code"], "not_found");
+    }
     Ok(())
 }

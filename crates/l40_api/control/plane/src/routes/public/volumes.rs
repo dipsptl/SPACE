@@ -94,6 +94,28 @@ impl StoredVolume {
         matches!(self.state, VolumeState::Available { .. })
             && now - self.record.created_at >= time::Duration::days(30)
     }
+
+    fn visible_at(&self, org_id: OrgId, id: PublicVolumeId, now: OffsetDateTime) -> bool {
+        self.record.org_id == org_id && self.record.id == id && !self.expired_at(now)
+    }
+
+    /// Check the locked record before removing it, never a prior GET result.
+    pub fn check_delete(
+        &self,
+        org_id: OrgId,
+        id: PublicVolumeId,
+        now: OffsetDateTime,
+    ) -> Result<(), DeleteVolumeError> {
+        if !self.visible_at(org_id, id, now) {
+            return Err(DeleteVolumeError::NotFound);
+        }
+        match self.state {
+            VolumeState::Available { .. } => Ok(()),
+            VolumeState::Attaching { .. }
+            | VolumeState::Attached { .. }
+            | VolumeState::FailedBound { .. } => Err(DeleteVolumeError::InUse),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -198,6 +220,16 @@ pub enum VolumeStoreError {
 #[error("volume service temporarily unavailable")]
 pub struct VolumeUnavailable;
 
+#[derive(Debug, thiserror::Error)]
+pub enum DeleteVolumeError {
+    #[error("volume not found")]
+    NotFound,
+    #[error("volume is already reserved or attached")]
+    InUse,
+    #[error(transparent)]
+    Unavailable(#[from] VolumeUnavailable),
+}
+
 pub type VolumeStoreFuture<'a, T = VolumeRecord, E = VolumeStoreError> =
     Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
@@ -209,6 +241,15 @@ pub trait VolumeStore: Send + Sync {
         org_id: OrgId,
         volume_id: PublicVolumeId,
     ) -> VolumeStoreFuture<'_, Option<StoredVolume>, VolumeUnavailable>;
+
+    /// The org-scoped lookup, [`StoredVolume::check_delete`] and removal
+    /// must be atomic with respect to attachment, expiry and other deletes.
+    /// Preserve the original create response for idempotent retries.
+    fn delete_available_volume(
+        &self,
+        org_id: OrgId,
+        volume_id: PublicVolumeId,
+    ) -> VolumeStoreFuture<'_, (), DeleteVolumeError>;
 }
 
 fn volume_store(state: &AppState) -> Result<&dyn VolumeStore, PublicApiError> {
@@ -238,16 +279,32 @@ pub(super) async fn get_volume(
         .get_volume(org.id, id)
         .await
         .map_err(|_| PublicApiError::service_unavailable("Storage temporarily unavailable."))?
-        .filter(|volume| {
-            volume.record.org_id == org.id
-                && volume.record.id == id
-                && !volume.expired_at(OffsetDateTime::now_utc())
-        })
+        .filter(|volume| volume.visible_at(org.id, id, OffsetDateTime::now_utc()))
         .ok_or_else(volume_not_found)?;
     Ok(Json(VolumeResponse::from_record(
         volume.record,
         volume.state,
     )?))
+}
+
+pub(super) async fn delete_volume(
+    State(state): State<AppState>,
+    Extension(AuthOrg(org)): Extension<AuthOrg>,
+    Path(raw): Path<String>,
+) -> Result<StatusCode, PublicApiError> {
+    let id = parse_volume_id(&raw)?;
+    let store = volume_store(&state)?;
+    match store.delete_available_volume(org.id, id).await {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(DeleteVolumeError::NotFound) => Err(volume_not_found()),
+        Err(DeleteVolumeError::InUse) => Err(PublicApiError::conflict_with_reason(
+            "Volume is already reserved or attached.",
+            "volume_in_use",
+        )),
+        Err(DeleteVolumeError::Unavailable(_)) => Err(PublicApiError::service_unavailable(
+            "Storage temporarily unavailable.",
+        )),
+    }
 }
 
 pub(super) async fn create_volume(
@@ -299,4 +356,4 @@ pub(super) async fn create_volume(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
