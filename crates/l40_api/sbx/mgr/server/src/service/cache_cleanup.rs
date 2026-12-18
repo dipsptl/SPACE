@@ -3,8 +3,11 @@ use pplx_space_snapshot_model::LocalArtifactId;
 #[cfg(test)]
 use super::cleanup_support::CleanupLockGuard;
 use super::cleanup_support::CleanupLockTryResult;
-use super::write_gate::DrainCompatible;
+use super::write_gate::{DrainCompatible, UnlockedWriter};
 use super::*;
+
+use crate::activation_seal::SealRefusal;
+
 
 use crate::metrics::sandbox::worker::{
     InventoryReconcileOperation, InventoryReconcileOutcome, InventoryReconcileReason,
@@ -894,10 +897,14 @@ pub(super) struct InventoryOwnershipGuards<
     CleanupGuard,
     StagingGuard,
     Retirement = fn(&str) -> Option<fn()>,
+    MaterializationAdmission = fn(&str) -> Result<(), SealRefusal>,
+    MaterializationGuard = (),
 > {
     try_cleanup_guard: CleanupGuard,
     try_restore_staging_guard: StagingGuard,
     try_retirement: Retirement,
+    admit_first_materialization: MaterializationAdmission,
+    _materialization_guard: std::marker::PhantomData<MaterializationGuard>,
     observe_execution: &'a dyn Fn(SandboxId) -> Result<Option<ExecutionFence>, Status>,
     /// Node-manager verdicts gathered before this pass. Without them, orphans
     /// with retained sources wait for a pass that has them.
@@ -914,6 +921,8 @@ impl<'a, CleanupGuard, StagingGuard> InventoryOwnershipGuards<'a, CleanupGuard, 
             try_cleanup_guard,
             try_restore_staging_guard,
             try_retirement: |_| Some(|| {}),
+            admit_first_materialization: |_| Ok(()),
+            _materialization_guard: std::marker::PhantomData,
             observe_execution,
             retained_sources: None,
         }
@@ -927,15 +936,42 @@ impl<'a, CleanupGuard, StagingGuard> InventoryOwnershipGuards<'a, CleanupGuard, 
             try_cleanup_guard: self.try_cleanup_guard,
             try_restore_staging_guard: self.try_restore_staging_guard,
             try_retirement,
+            admit_first_materialization: self.admit_first_materialization,
+            _materialization_guard: std::marker::PhantomData,
             observe_execution: self.observe_execution,
             retained_sources: self.retained_sources,
         }
     }
 }
 
-impl<'a, CleanupGuard, StagingGuard, Retirement>
-    InventoryOwnershipGuards<'a, CleanupGuard, StagingGuard, Retirement>
+impl<'a, CleanupGuard, StagingGuard, Retirement, MaterializationAdmission, MaterializationGuard>
+    InventoryOwnershipGuards<
+        'a,
+        CleanupGuard,
+        StagingGuard,
+        Retirement,
+        MaterializationAdmission,
+        MaterializationGuard,
+    >
 {
+    pub(super) fn with_first_materialization<A, G>(
+        self,
+        admit_first_materialization: A,
+    ) -> InventoryOwnershipGuards<'a, CleanupGuard, StagingGuard, Retirement, A, G>
+    where
+        A: Fn(&str) -> Result<G, SealRefusal>,
+    {
+        InventoryOwnershipGuards {
+            try_cleanup_guard: self.try_cleanup_guard,
+            try_restore_staging_guard: self.try_restore_staging_guard,
+            try_retirement: self.try_retirement,
+            admit_first_materialization,
+            _materialization_guard: std::marker::PhantomData,
+            observe_execution: self.observe_execution,
+            retained_sources: self.retained_sources,
+        }
+    }
+
     pub(super) fn with_retained_sources(
         mut self,
         verdicts: &'a crate::retained_source::RetainedSourceVerdicts,
@@ -945,6 +981,7 @@ impl<'a, CleanupGuard, StagingGuard, Retirement>
     }
 }
 
+
 pub(super) fn reconcile_sandbox_inventory_ids<
     Db,
     CleanupGuard,
@@ -952,6 +989,8 @@ pub(super) fn reconcile_sandbox_inventory_ids<
     RestoreStagingGuard,
     Retirement,
     RetirementGuard,
+    MaterializationAdmission,
+    MaterializationGuard,
 >(
     db: &Db,
     paths: SandboxInventoryPaths<'_>,
@@ -959,7 +998,14 @@ pub(super) fn reconcile_sandbox_inventory_ids<
     live_ids: Vec<SandboxId>,
     runtime_artifact_ids: Vec<SandboxId>,
     source: ReconcileSource,
-    guards: InventoryOwnershipGuards<'_, CleanupGuard, StagingGuard, Retirement>,
+    guards: InventoryOwnershipGuards<
+        '_,
+        CleanupGuard,
+        StagingGuard,
+        Retirement,
+        MaterializationAdmission,
+        MaterializationGuard,
+    >,
 ) -> Result<SandboxInventoryReconcileReport, InventoryError>
 where
     Db: InventoryDbAccess,
@@ -967,7 +1013,9 @@ where
     StagingGuard: Fn(SandboxId) -> Option<RestoreStagingGuard>,
     Retirement: Fn(&str) -> Option<RetirementGuard>,
     RetirementGuard: FnOnce(),
+    MaterializationAdmission: Fn(&str) -> Result<MaterializationGuard, SealRefusal>,
 {
+
     let rows = db.with_connection(|conn| {
         crate::db::scan::all_sandboxes(conn, crate::db::scan::SkipUndecodableRows)
     })??;
@@ -985,13 +1033,6 @@ where
     )
 }
 
-struct InventoryDiscovery {
-    rows: Vec<crate::db::SandboxRow>,
-    disk_ids: Vec<SandboxId>,
-    live_ids: Vec<SandboxId>,
-    runtime_artifact_ids: Vec<SandboxId>,
-}
-
 fn reconcile_inventory_batch<
     Db,
     CleanupGuard,
@@ -999,12 +1040,21 @@ fn reconcile_inventory_batch<
     RestoreStagingGuard,
     Retirement,
     RetirementGuard,
+    MaterializationAdmission,
+    MaterializationGuard,
 >(
     db: &Db,
     paths: SandboxInventoryPaths<'_>,
     discovery: InventoryDiscovery,
     source: ReconcileSource,
-    guards: InventoryOwnershipGuards<'_, CleanupGuard, StagingGuard, Retirement>,
+    guards: InventoryOwnershipGuards<
+        '_,
+        CleanupGuard,
+        StagingGuard,
+        Retirement,
+        MaterializationAdmission,
+        MaterializationGuard,
+    >,
 ) -> Result<SandboxInventoryReconcileReport, InventoryError>
 where
     Db: InventoryDbAccess,
@@ -1012,7 +1062,9 @@ where
     StagingGuard: Fn(SandboxId) -> Option<RestoreStagingGuard>,
     Retirement: Fn(&str) -> Option<RetirementGuard>,
     RetirementGuard: FnOnce(),
+    MaterializationAdmission: Fn(&str) -> Result<MaterializationGuard, SealRefusal>,
 {
+
     let InventoryDiscovery {
         rows,
         disk_ids,
@@ -1253,6 +1305,25 @@ where
         })?? {
             continue;
         }
+        let _materialization_admission =
+            match (guards.admit_first_materialization)(&sandbox_id.to_string()) {
+                Ok(admission) => admission,
+                Err(error) => {
+                    inventory_reconcile(
+                        InventoryReconcileOperation::OrphanMaterialization,
+                        InventoryReconcileOutcome::Deferred,
+                        InventoryReconcileReason::MaterializationError,
+                    );
+                    tracing::debug!(
+                        source = %source,
+                        sandbox_id = %sandbox_id,
+                        %error,
+                        "deferring orphan materialization while node activations are sealed"
+                    );
+                    continue;
+                }
+            };
+
         let observed_presence = SandboxInventoryPresence {
             has_cache_root: disk_ids.contains(sandbox_id),
             has_live_runtime: live_ids.contains(sandbox_id),
@@ -1549,7 +1620,12 @@ impl SandboxManagerService {
                     },
                     &observe_execution,
                 )
-                .with_retirement(|sandbox_id: &str| self.try_registration_retirement(sandbox_id)),
+                .with_retirement(|sandbox_id: &str| self.try_registration_retirement(sandbox_id))
+                .with_first_materialization(|sandbox_id: &str| {
+                    self.write_gate
+                        .admit(sandbox_id, UnlockedWriter::FirstMaterialization)
+                }),
+
             )?;
             let changed_ids = report.changed_ids();
             Ok((report, changed_ids))
